@@ -1,0 +1,1051 @@
+---
+title: "SARIMA,Full_SARIMAX,Reduced_SARIMAX"
+author: "YAO YAFEI"
+date: "2025-12-14"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+```{r}
+############################################################
+# 0. Load data and construct quarterly time series
+############################################################
+
+library(readxl)
+library(dplyr)
+library(forecast)
+library(tseries)
+library(FinTS)
+
+# 1) Read the four Excel files
+# Dataset description: The file named "CAR" contains Hong Kong air cargo volume in kilotons; "GDP" is Hong Kong GDP at current prices in million HKD; "TRA" is Hong Kong's total trade with all countries in million HKD; "FUE" is the spot price of aviation fuel in USD per gallon.
+car_df <- read_excel("E:/A学习/A第二学期/SQB7038 P1/数据/SARIMAX数据处理/导入R/CAR.xlsx")   # Year, Quarter, CAR
+gdp_df <- read_excel("E:/A学习/A第二学期/SQB7038 P1/数据/SARIMAX数据处理/导入R/GDP.xlsx")   # Year, Quarter, GDP
+tra_df <- read_excel("E:/A学习/A第二学期/SQB7038 P1/数据/SARIMAX数据处理/导入R/TRA.xlsx")   # Year, Quarter, TRA
+fue_df <- read_excel("E:/A学习/A第二学期/SQB7038 P1/数据/SARIMAX数据处理/导入R/FUE.xlsx")   # Year, Quarter, FUE
+
+# 2) Standardize column names
+colnames(car_df) <- c("Year", "Quarter", "CAR")
+colnames(gdp_df) <- c("Year", "Quarter", "GDP")
+colnames(tra_df) <- c("Year", "Quarter", "TRA")
+colnames(fue_df) <- c("Year", "Quarter", "FUE")
+
+# 3) Merge the four tables and sort by time
+data_q <- car_df %>%
+  inner_join(gdp_df, by = c("Year","Quarter")) %>%
+  inner_join(tra_df, by = c("Year","Quarter")) %>%
+  inner_join(fue_df, by = c("Year","Quarter")) %>%
+  arrange(Year, Quarter)
+
+# ==========================================================
+#  Dummy variable DUM
+#  Definition: Value 1 for 2020 Q1 to 2022 Q4, 0 for all other periods.
+# ==========================================================
+data_q <- data_q %>%
+  mutate(DUM = ifelse(Year >= 2020 & Year <= 2022, 1, 0))
+
+# Check if DUM is set correctly (view data for 2019-2023)
+print("Check DUM variable setting:")
+print(data_q %>% filter(Year >= 2019 & Year <= 2023))
+
+# Check the merge result
+if (nrow(data_q) == 0) {
+  stop("Merged data_q has zero rows. Please check if Year/Quarter in the four Excel files are consistent.")
+}
+
+# 4) Construct ts objects
+start_year    <- data_q$Year[1]
+start_quarter <- data_q$Quarter[1]
+
+car_ts <- ts(data_q$CAR, start = c(start_year, start_quarter), frequency = 4)
+gdp_ts <- ts(data_q$GDP, start = c(start_year, start_quarter), frequency = 4)
+tra_ts <- ts(data_q$TRA, start = c(start_year, start_quarter), frequency = 4)
+fue_ts <- ts(data_q$FUE, start = c(start_year, start_quarter), frequency = 4)
+dum_ts <- ts(data_q$DUM, start = c(start_year, start_quarter), frequency = 4) # New ts object for DUM
+
+
+# 5) Exogenous variable matrix (scale() is applied here for standardization)
+# ==========================================================
+# Note:
+# The scale() function converts data to "Z-scores" (i.e., (x - mean) / sd)
+# This transforms GDP, TRA, and FUE into values centered around 0 with a standard deviation of 1.
+# DUM is a 0/1 dummy variable and typically does not need standardization; keep it as is.
+# ==========================================================
+
+xreg_all <- cbind(
+  GDP = as.numeric(scale(gdp_ts)),  # Standardize GDP
+  TRA = as.numeric(scale(tra_ts)),  # Standardize TRA
+  FUE = as.numeric(scale(fue_ts)),  # Standardize FUE
+  DUM = as.numeric(dum_ts)          # Keep DUM as 0/1 for easier interpretation of intercept changes
+)
+
+# Check the scaled data (the first few rows should be between -3 and 3)
+print("First 6 rows of standardized exogenous variables:")
+print(head(xreg_all))
+```
+
+
+
+
+
+```{r}
+library(forecast)
+
+# ACF
+ggAcf(
+  car_ts,
+  lag.max = 20
+) +
+  ggtitle("ACF of CAR (Original Series)")
+
+# PACF
+ggPacf(
+  car_ts,
+  lag.max = 20
+) +
+  ggtitle("PACF of CAR (Original Series)")
+
+```
+
+```{r}
+library(tseries)
+# CAR原始数据的ADF检验
+adf_result <- adf.test(car_ts)
+
+print(adf_result)
+
+```
+```{r}
+library(urca)
+
+adf_trend <- ur.df(
+  car_ts,
+  type = "trend",     # 截距 + 线性趋势
+  selectlags = "AIC"
+)
+
+summary(adf_trend)
+
+```
+
+
+```{r}
+############################################################
+# 1. Unit Root Test
+############################################################
+
+adf.test(car_ts)          
+nsdiffs(car_ts, m = 4)  
+
+d <- 0  
+D <- 1
+s <- 4
+```
+
+
+```{r}
+############################################################
+# 2. ACF / PACF for Manual Order Selection
+############################################################
+
+car_seasonal_diff <- diff(car_ts, lag = 4)  # Seasonal differencing only
+
+par(mfrow = c(1,2))
+acf(as.numeric(car_seasonal_diff), lag.max = 24, main = "ACF of seasonal diff CAR")
+pacf(as.numeric(car_seasonal_diff), lag.max = 24, main = "PACF of seasonal diff CAR")
+par(mfrow = c(1,1))
+```
+```{r}
+# ============================================================
+# 3. Modify manual SARIMAX candidate structures (based on visual analysis)
+# ============================================================
+
+# Fixed parameters: d=0 (ADF test), D=1 (nsdiffs result), s=4
+d_fixed <- 0
+D_fixed <- 1
+
+candidates <- rbind(
+  # --- Core candidate group ---
+  
+  # 1. Pure MA perspective: ACF Lag 1 cutoff + seasonal SMA(1)
+  # Explanation: Assumes short-term fluctuations only affect one period
+  c(p = 0, d = d_fixed, q = 1, P = 0, D = D_fixed, Q = 1),  # SARIMAX(0,0,1)(0,1,1)[4]
+  
+  # 2. Pure AR perspective: PACF Lag 1 cutoff + seasonal SMA(1) 
+  # Explanation: Classic model assuming current value mainly affected by previous quarter
+  c(p = 1, d = d_fixed, q = 0, P = 0, D = D_fixed, Q = 1),  # SARIMAX(1,0,0)(0,1,1)[4]
+  
+  # 3. Mixed ARMA perspective: Both ACF/PACF Lag 1 significant + seasonal SMA(1)
+  # Explanation: Most likely best fitting model, capturing both short-term autoregressive and moving average components
+  c(p = 1, d = d_fixed, q = 1, P = 0, D = D_fixed, Q = 1),  # SARIMAX(1,0,1)(0,1,1)[4]
+  
+  # --- Extended testing group ---
+  
+  # 4. Higher-order AR perspective: PACF Lag 2 also appears quite significant
+  c(p = 2, d = d_fixed, q = 0, P = 0, D = D_fixed, Q = 1),  # SARIMAX(2,0,0)(0,1,1)[4]
+  
+  # 5. Complex mixed perspective (to prevent underfitting)
+  c(p = 1, d = d_fixed, q = 1, P = 1, D = D_fixed, Q = 1)   # SARIMAX(1,0,1)(1,1,1)[4]
+)
+
+print("Candidate models selected based on ACF/PACF plots:")
+print(candidates)
+```
+
+```{r}
+############################################################
+# 4. Fit SARIMAX for each candidate model + record AIC / BIC / RMSE
+############################################################
+
+results <- data.frame()
+fits    <- list()
+
+for (i in seq_len(nrow(candidates))) {
+  ord  <- c(candidates[i,"p"], candidates[i,"d"], candidates[i,"q"])
+  seas <- c(candidates[i,"P"], candidates[i,"D"], candidates[i,"Q"])
+  
+  cat("Fitting model", i, 
+      ": (", ord[1], ord[2], ord[3], ")x(",
+      seas[1], seas[2], seas[3], ")[4]\n")
+  
+  fit_i <- try(
+    Arima(
+      y        = car_ts,
+      order    = ord,
+      seasonal = list(order = seas, period = s),
+      xreg     = xreg_all, # Now includes DUM
+      method   = "ML"
+    ),
+    silent = TRUE
+  )
+  
+  if (inherits(fit_i, "try-error")) {
+    cat("  → Fitting failed, skipping.\n")
+    next
+  }
+  
+  fits[[i]] <- fit_i
+  
+  # Calculate AIC, BIC
+  aic_i <- AIC(fit_i)
+  bic_i <- BIC(fit_i)
+  
+  # Calculate in-sample RMSE
+  resid_i <- residuals(fit_i)
+  rmse_i  <- sqrt(mean(resid_i^2, na.rm = TRUE))
+  
+  results <- rbind(
+    results,
+    data.frame(
+      index = i,
+      p = ord[1], d = ord[2], q = ord[3],
+      P = seas[1], D = seas[2], Q = seas[3],
+      AIC = aic_i,
+      BIC = bic_i,
+      RMSE = rmse_i
+    )
+  )
+}
+
+# Sort by AIC in ascending order
+results_sorted <- results[order(results$AIC), ]
+print("Candidate model comparison results:")
+print(results_sorted)
+```
+
+```{r}
+############################################################
+# 5. Select the model with smallest AIC, view parameters + residual diagnostics
+############################################################
+
+if (nrow(results_sorted) > 0) {
+  best_index <- results_sorted$index[1]
+  best_fit <- fits[[best_index]]
+  
+  print("Best model summary:")
+  summary(best_fit)
+  
+  # Residuals
+  resid_best <- residuals(best_fit)
+  
+  # Ljung-Box test (check if residuals are white noise)
+  print(Box.test(resid_best, lag = 8, type = "Ljung-Box"))
+  print(Box.test(resid_best, lag = 12, type = "Ljung-Box"))
+  
+  # Ljung-Box test on squared residuals (check for ARCH effects)
+  print(Box.test(resid_best^2, lag = 8, type = "Ljung-Box"))
+  print(Box.test(resid_best^2, lag = 12, type = "Ljung-Box"))
+  
+  # ARCH test (FinTS package)
+  print(ArchTest(resid_best, lags = 8))
+  
+  # Residual plots
+  par(mfrow = c(2,2))
+  plot(resid_best, main = "SARIMAX Residuals", ylab = "Residuals")
+  acf(resid_best, main = "ACF of residuals")
+  acf(resid_best^2, main = "ACF of squared residuals")
+  qqnorm(resid_best); qqline(resid_best)
+  par(mfrow = c(1,1))
+} else {
+  cat("No models fitted successfully. Please check data or candidate parameters.\n")
+}
+```
+
+```{r}
+############################################################
+# 6. In-depth analysis of exogenous variable coefficients (Interpretation)
+############################################################
+
+# 1) Extract coefficients and standard errors
+coefs <- coef(best_fit)
+se    <- sqrt(diag(best_fit$var.coef))
+
+# 2) Calculate t-statistic and p-value
+t_stat <- coefs / se
+p_val  <- 2 * (1 - pnorm(abs(t_stat)))  # Two-tailed test
+
+# 3) Organize into a table
+coef_summary <- data.frame(
+  Variable = names(coefs),
+  Estimate = round(coefs, 4),        # Coefficient estimate
+  Std_Error = round(se, 4),          # Standard error
+  t_value = round(t_stat, 4),        # t-statistic
+  p_value = round(p_val, 4),         # p-value
+  Significance = ifelse(p_val < 0.01, "***",
+                 ifelse(p_val < 0.05, "**",
+                 ifelse(p_val < 0.1,  "*", " ")))
+)
+
+# 4) Filter only the exogenous variables (Xreg) portion
+# AR/MA coefficients are internal model structures; here we want to examine GDP, TRA, FUE, DUM
+# Typically exogenous variables appear directly by their variable names
+xreg_names <- c("GDP", "TRA", "FUE", "DUM") 
+xreg_summary <- coef_summary %>% 
+  filter(Variable %in% xreg_names)
+
+print("【Exogenous Variables Impact Analysis Table】")
+print(xreg_summary)
+```
+
+```{r}
+############################################################
+# 7. Model Simplification: Removing Insignificant Variables (GDP, FUE) and Comparison
+############################################################
+
+# 1) Prepare two exogenous variable matrices
+# ----------------------------------------------------------
+# A. Full variable matrix (Full Model): Contains GDP, TRA, FUE, DUM (already standardized)
+xreg_full <- cbind(
+  GDP = as.numeric(scale(gdp_ts)),
+  TRA = as.numeric(scale(tra_ts)),
+  FUE = as.numeric(scale(fue_ts)),
+  DUM = as.numeric(dum_ts)
+)
+
+# B. Simplified matrix (Reduced Model): Only retains significant TRA, DUM (already standardized)
+xreg_reduced <- cbind(
+  TRA = as.numeric(scale(tra_ts)), # Keep standardized for coefficient comparison
+  DUM = as.numeric(dum_ts)
+)
+
+# 2) Fit two models (using previously determined optimal structure)
+# ----------------------------------------------------------
+# Set optimal structure (based on your previous AIC results)
+final_order <- c(1, 0, 0)
+final_seas  <- c(0, 1, 1)
+
+# Model A: Full Model
+fit_full <- Arima(
+  y = car_ts,
+  order = final_order,
+  seasonal = list(order = final_seas, period = 4),
+  xreg = xreg_full,
+  method = "ML"
+)
+
+# Model B: Reduced Model
+fit_reduced <- Arima(
+  y = car_ts,
+  order = final_order,
+  seasonal = list(order = final_seas, period = 4),
+  xreg = xreg_reduced,
+  method = "ML"
+)
+
+# 3) Create comparison scoreboard (AIC, BIC, RMSE)
+# ----------------------------------------------------------
+get_metrics <- function(fit) {
+  c(AIC  = AIC(fit),
+    BIC  = BIC(fit),
+    RMSE = accuracy(fit)[,"RMSE"])
+}
+
+comparison_table <- data.frame(
+  Metric = c("AIC (lower is better)", "BIC (lower is better)", "RMSE (lower is better)"),
+  Full_Model    = get_metrics(fit_full),
+  Reduced_Model = get_metrics(fit_reduced)
+)
+
+# Calculate improvement of "Reduced Model" compared to "Full Model"
+comparison_table$Improvement = ifelse(
+  comparison_table$Reduced_Model < comparison_table$Full_Model, 
+  "Better ✅", 
+  "Worse ❌"
+)
+
+print("【Model Performance Comparison Table】")
+print(comparison_table)
+
+# 4) View detailed coefficients of the reduced model
+# ----------------------------------------------------------
+print("【Reduced Model Summary】")
+summary(fit_reduced)
+
+# Check residuals of the reduced model again to ensure removing variables didn't worsen residuals
+checkresiduals(fit_reduced)
+```
+
+```{r}
+############################################################
+# 9. Ultimate Model Comparison (Pure ARIMA vs Full Variables vs Reduced Variables)
+############################################################
+
+# 1) Prepare data
+# ----------------------------------------------------------
+# A. Pure ARIMA: No xreg matrix needed
+
+# B. Full variable matrix (Full): Contains all variables (standardized)
+xreg_full <- cbind(
+  GDP = as.numeric(scale(gdp_ts)),
+  TRA = as.numeric(scale(tra_ts)),
+  FUE = as.numeric(scale(fue_ts)),
+  DUM = as.numeric(dum_ts)
+)
+
+# C. Reduced matrix (Reduced): Only contains significant variables (standardized)
+xreg_reduced <- cbind(
+  TRA = as.numeric(scale(tra_ts)),
+  DUM = as.numeric(dum_ts)
+)
+
+# 2) Set unified optimal structure: ARIMA(1,0,0)(0,1,1)[4]
+# ----------------------------------------------------------
+best_ord  <- c(1, 0, 0)
+best_seas <- c(0, 1, 1)
+
+# 3) Fit three models
+# ----------------------------------------------------------
+# Model 1: Pure ARIMA (no xreg)
+fit_pure <- Arima(
+  y = car_ts,
+  order = best_ord,
+  seasonal = list(order = best_seas, period = 4),
+  # Note: No xreg parameter here
+  method = "ML"
+)
+
+# Model 2: Full variable model (Full Xreg)
+fit_full <- Arima(
+  y = car_ts,
+  order = best_ord,
+  seasonal = list(order = best_seas, period = 4),
+  xreg = xreg_full,
+  method = "ML"
+)
+
+# Model 3: Reduced model (Reduced Xreg)
+fit_reduced <- Arima(
+  y = car_ts,
+  order = best_ord,
+  seasonal = list(order = best_seas, period = 4),
+  xreg = xreg_reduced,
+  method = "ML"
+)
+
+# 4) Create ultimate comparison table
+# ----------------------------------------------------------
+get_metrics <- function(fit) {
+  c(AIC  = AIC(fit),
+    BIC  = BIC(fit),
+    RMSE = accuracy(fit)[,"RMSE"])
+}
+
+final_comparison <- data.frame(
+  Metric = c("AIC", "BIC", "RMSE"),
+  Pure_ARIMA    = get_metrics(fit_pure),
+  Full_SARIMAX  = get_metrics(fit_full),
+  Reduced_SARIMAX = get_metrics(fit_reduced)
+)
+
+# 5) Print results
+print("【Ultimate Model Comparison Table】")
+print(final_comparison)
+
+# 6) Calculate improvement magnitude (for reference only)
+# See how much AIC decreased after introducing exogenous variables
+aic_improvement <- AIC(fit_pure) - AIC(fit_reduced)
+print(paste("After introducing TRA and DUM, AIC decreased by:", round(aic_improvement, 2)))
+
+# Choose reduced_SARIMAX(TRA,DUM)
+```
+
+```{r}
+############################################################
+# 10.Full_SARIMAX Residual Heteroskedasticity Test
+############################################################
+
+# Full SARIMAX
+# order = c(1,0,0), seasonal = c(0,1,1)
+# xreg = cbind(GDP, TRA, FUE, DUM)
+
+res_full <- residuals(fit_full)
+res_full <- na.omit(res_full)
+
+library(FinTS)
+ArchTest(res_full, lags = 4)
+
+```
+```{r}
+############################################################
+# 11. Reduced_SARIMAX Residual Heteroskedasticity Test
+############################################################
+
+# order = c(1,0,0), seasonal = c(0,1,1)
+# xreg = cbind(TRA, DUM)
+res_reduced <- residuals(fit_reduced)
+res_reduced <- na.omit(res_reduced)
+
+ArchTest(res_reduced, lags = 4)
+
+```
+
+
+```{r}
+##############################################################################
+# 12. Forecast Future CAR (2025 Q4 - 2027 Q3)
+##############################################################################
+
+library(ggplot2)
+library(forcats)
+
+# Set the forecast horizon (8 quarters in total from 2025 Q4 to 2027 Q3)
+h_steps <- 8
+
+# ===========================================================================
+# Step 1: Prepare Future Exogenous Variables (Future Xreg)
+# ===========================================================================
+
+# 1. Forecast future TRA (Total Trade Volume)
+# Since we don't know the future TRA, we need to first build a model to forecast TRA
+# Use auto.arima to automatically select the optimal model for TRA
+fit_tra_model <- auto.arima(tra_ts)
+fcast_tra_obj <- forecast(fit_tra_model, h = h_steps)
+future_tra_values <- fcast_tra_obj$mean  # Extract the forecast mean values
+
+# 2. Prepare future DUM (Dummy Variable)
+# Assume that the shocks from 2020 to 2022 have ended, and all future DUM values are 0
+future_dum_values <- rep(0, h_steps)
+
+# 3. Standardization (Very Important!)
+# We must use the mean and standard deviation of [historical data] to standardize [future data]
+# This ensures the consistency of the model's coefficient scales
+
+# Obtain the mean and standard deviation of historical TRA
+tra_mean <- mean(tra_ts, na.rm = TRUE)
+tra_sd   <- sd(tra_ts, na.rm = TRUE)
+
+# Standardize future TRA
+future_tra_scaled <- (future_tra_values - tra_mean) / tra_sd
+
+# Construct the future exogenous variable matrix
+xreg_future <- cbind(
+  TRA = as.numeric(future_tra_scaled),
+  DUM = as.numeric(future_dum_values)
+)
+
+# Reconstruct the historical exogenous variable matrix (ensure consistency with previous fitting)
+xreg_reduced_hist <- cbind(
+  TRA = as.numeric(scale(tra_ts)), 
+  DUM = as.numeric(dum_ts)
+)
+
+# ===========================================================================
+# Step 2: Fitting and Forecasting with the Final Model
+# ===========================================================================
+
+# 1. Re-fit the final selected model
+# Model: SARIMAX(1,0,0)(0,1,1)[4] with Xreg(TRA, DUM)
+final_fit <- Arima(
+  y = car_ts,
+  order = c(1, 0, 0),
+  seasonal = list(order = c(0, 1, 1), period = 4),
+  xreg = xreg_reduced_hist,
+  method = "ML"
+)
+
+# 2. Perform forecasting
+# Pass the prepared xreg_future into the function
+final_forecast <- forecast(final_fit, xreg = xreg_future, h = h_steps)
+
+# Print the forecast values
+print("【Future 8 Quarters Forecast Values】")
+print(final_forecast)
+
+# ===========================================================================
+# Step 3: Visualize the Forecast Results
+# ===========================================================================
+
+# Use the built-in plotting function of the forecast package (including confidence intervals)
+plot(final_forecast, 
+     main = "Forecast of Hong Kong Air Cargo Volume (2025 Q4 - 2027 Q3)",
+     ylab = "Air Cargo Volume (Kiloton)",
+     xlab = "Year",
+     shadecols = "oldstyle") # Style adjustment
+
+# Add legend explanation
+legend("topleft", legend = c("History", "Forecast"), 
+       col = c("black", "blue"), lty = 1, lwd = 2)
+
+# If you want to see the zoomed-in plot of recent years (e.g., starting from 2018)
+autoplot(final_forecast) +
+  xlim(c(2018, 2028)) +
+  ggtitle("Zoomed-in Forecast: HK Air Cargo (Reduced SARIMAX)") +
+  ylab("Volume (Thousand Tons)") +
+  theme_minimal()
+```
+
+```{r}
+############################################################
+# 6. Figures: Air cargo traffic visualizations
+#    (Based on existing ts object: car_ts)
+############################################################
+
+# ===============================
+# Figure 1:
+# Quarterly line chart of air cargo traffic (1999–2025)
+# ===============================
+plot(
+  car_ts,
+  type = "l",
+  col  = "steelblue",
+  lwd  = 2,
+  xlab = "Time",
+  ylab = "CAR (thousand tons)",
+  main = "Quarterly line chart of air cargo traffic for the period 1999–2025"
+)
+grid()
+
+
+# ===============================
+# Figure 2:
+# Seasonal air cargo traffic
+# ===============================
+seasonplot(
+  car_ts,
+  season.labels = c("Q1", "Q2", "Q3", "Q4"),
+  col  = "blue",
+  lwd  = 1.5,
+  xlab = "Season",
+  ylab = "CAR (thousand tons)",
+  main = "Seasonal air cargo traffic"
+)
+
+# Calculate and add seasonal means
+season_means <- tapply(car_ts, cycle(car_ts), mean)
+
+abline(
+  h   = season_means,
+  col = "red",
+  lwd = 2
+)
+
+legend(
+  "bottom",
+  legend = "Means by Season",
+  col    = "red",
+  lwd    = 2,
+  bty    = "n"
+)
+
+
+# ===============================
+# Figure 3:
+# Volatility of quarterly air cargo traffic
+# ===============================
+dCAR <- diff(car_ts)
+
+plot(
+  dCAR,
+  type = "l",
+  col  = "blue",
+  lwd  = 1.5,
+  xlab = "Time",
+  ylab = "ΔCAR",
+  main = "Volatility of quarterly air cargo traffic"
+)
+
+abline(h = 0, col = "gray40", lty = 2)
+grid()
+
+```
+
+```{r}
+############################################################
+# 6. Figures: Air cargo traffic visualizations
+#    (Robust version – handles object name mismatch)
+############################################################
+
+# ===============================
+# Safety check: ensure car_ts exists
+# ===============================
+if (!exists("car_ts")) {
+  if (exists("CAR_ts")) {
+    car_ts <- CAR_ts
+  } else {
+    stop("Neither 'car_ts' nor 'CAR_ts' exists. Please run the data construction code first.")
+  }
+}
+
+# ===============================
+# Figure 1:
+# Quarterly line chart of air cargo traffic (1999–2025)
+# ===============================
+plot(
+  car_ts,
+  type = "l",
+  col  = "steelblue",
+  lwd  = 2,
+  xlab = "Time",
+  ylab = "CAR (thousand tons)",
+  main = "Quarterly line chart of air cargo traffic for the period 1999–2025"
+)
+grid()
+
+
+# ===============================
+# Figure 2:
+# Seasonal air cargo traffic
+# ===============================
+seasonplot(
+  car_ts,
+  season.labels = c("Q1", "Q2", "Q3", "Q4"),
+  col  = "blue",
+  lwd  = 1.5,
+  xlab = "Season",
+  ylab = "CAR (thousand tons)",
+  main = "Seasonal air cargo traffic"
+)
+
+# Calculate and add seasonal means
+season_means <- tapply(car_ts, cycle(car_ts), mean)
+
+abline(
+  h   = season_means,
+  col = "red",
+  lwd = 2
+)
+
+legend(
+  "bottom",
+  legend = "Means by Season",
+  col    = "red",
+  lwd    = 2,
+  bty    = "n"
+)
+
+
+# ===============================
+# Figure 3:
+# Volatility of quarterly air cargo traffic
+# ===============================
+dCAR <- diff(car_ts)
+
+plot(
+  dCAR,
+  type = "l",
+  col  = "blue",
+  lwd  = 1.5,
+  xlab = "Time",
+  ylab = "ΔCAR",
+  main = "Volatility of quarterly air cargo traffic"
+)
+
+abline(h = 0, col = "gray40", lty = 2)
+grid()
+
+```
+```{r}
+############################################################
+# Figure 2: Seasonal air cargo traffic (CAR by Season)
+# EXACTLY matching the uploaded example figure
+############################################################
+
+# -------------------------------
+# Safety check: ensure car_ts exists
+# -------------------------------
+if (!exists("car_ts")) {
+  if (exists("CAR_ts")) {
+    car_ts <- CAR_ts
+  } else {
+    stop("Neither 'car_ts' nor 'CAR_ts' exists. Please run the ts construction code first.")
+  }
+}
+
+# -------------------------------
+# Seasonal plot
+# -------------------------------
+seasonplot(
+  car_ts,
+  col  = "blue",
+  lwd  = 1.2,
+  main = "CAR by Season",
+  ylab = "CAR (thousand tons)",
+  xlab = "",
+  season.labels = c("Q1", "Q2", "Q3", "Q4")
+)
+
+# -------------------------------
+# Add seasonal mean lines (panel-specific)
+# -------------------------------
+season_means <- tapply(car_ts, cycle(car_ts), mean)
+
+usr <- par("usr")   # get plotting region
+
+for (i in 1:4) {
+  segments(
+    x0 = usr[1], x1 = usr[2],
+    y0 = season_means[i], y1 = season_means[i],
+    col = "red", lwd = 2
+  )
+}
+
+# -------------------------------
+# Legend (bottom-center, boxed)
+# -------------------------------
+legend(
+  "bottom",
+  legend = "Means by Season",
+  col    = "red",
+  lwd    = 2,
+  bty    = "o",
+  cex    = 0.9
+)
+
+```
+
+```{r}
+############################################################
+# Figure 2: Seasonal air cargo traffic (CAR by Season)
+# EXACT structure matching the uploaded example
+############################################################
+
+# -------------------------------
+# Safety check
+# -------------------------------
+if (!exists("car_ts")) {
+  if (exists("CAR_ts")) {
+    car_ts <- CAR_ts
+  } else {
+    stop("Neither 'car_ts' nor 'CAR_ts' exists.")
+  }
+}
+
+# -------------------------------
+# Prepare data
+# -------------------------------
+time_index <- time(car_ts)
+season_id  <- cycle(car_ts)
+
+# -------------------------------
+# Plot layout: 1 row, 4 columns
+# -------------------------------
+par(mfrow = c(1, 4), mar = c(4, 4, 3, 1), oma = c(0, 0, 2, 0))
+
+season_names <- c("Q1", "Q2", "Q3", "Q4")
+
+for (q in 1:4) {
+
+  # Extract quarterly series
+  y_q <- car_ts[season_id == q]
+  t_q <- time_index[season_id == q]
+
+  plot(
+    t_q, y_q,
+    type = "l",
+    col  = "blue",
+    lwd  = 1.2,
+    xlab = season_names[q],
+    ylab = ifelse(q == 1, "CAR (thousand tons)", ""),
+    main = "",
+    xaxt = "n"
+  )
+
+  # Add seasonal mean line (within panel)
+  abline(
+    h   = mean(y_q),
+    col = "red",
+    lwd = 2
+  )
+}
+
+# -------------------------------
+# Main title
+# -------------------------------
+mtext("CAR by Season", outer = TRUE, cex = 1.6, font = 2)
+
+# -------------------------------
+# Legend (center bottom)
+# -------------------------------
+legend(
+  "bottom",
+  inset = -0.25,
+  legend = "Means by Season",
+  col    = "red",
+  lwd    = 2,
+  bty    = "o",
+  horiz  = TRUE,
+  xpd    = TRUE
+)
+
+# Reset layout
+par(mfrow = c(1, 1))
+
+```
+```{r}
+############################################################
+# Figure 2: Seasonal air cargo traffic (CAR by Season)
+# Unified y-axis scale
+############################################################
+
+# -------------------------------
+# Safety check
+# -------------------------------
+if (!exists("car_ts")) {
+  if (exists("CAR_ts")) {
+    car_ts <- CAR_ts
+  } else {
+    stop("Neither 'car_ts' nor 'CAR_ts' exists.")
+  }
+}
+
+# -------------------------------
+# Prepare data
+# -------------------------------
+time_index <- time(car_ts)
+season_id  <- cycle(car_ts)
+
+# -------------------------------
+# >>> NEW: unified y-axis limits <<<
+# -------------------------------
+y_lim <- range(car_ts, na.rm = TRUE)
+
+# -------------------------------
+# Plot layout: 1 row, 4 columns
+# -------------------------------
+par(mfrow = c(1, 4), mar = c(4, 4, 3, 1), oma = c(0, 0, 2, 0))
+
+season_names <- c("Q1", "Q2", "Q3", "Q4")
+
+for (q in 1:4) {
+
+  # Extract quarterly series
+  y_q <- car_ts[season_id == q]
+  t_q <- time_index[season_id == q]
+
+  plot(
+    t_q, y_q,
+    type = "l",
+    col  = "blue",
+    lwd  = 1.2,
+    xlab = season_names[q],
+    ylab = ifelse(q == 1, "CAR (thousand tons)", ""),
+    main = "",
+    xaxt = "n",
+    ylim = y_lim          # <<< 关键修改
+  )
+
+  # Add seasonal mean line (within panel)
+  abline(
+    h   = mean(y_q),
+    col = "red",
+    lwd = 2
+  )
+}
+
+# -------------------------------
+# Main title
+# -------------------------------
+mtext("CAR by Season", outer = TRUE, cex = 1.6, font = 2)
+
+# -------------------------------
+# Legend (center bottom)
+# -------------------------------
+legend(
+  "bottom",
+  inset = -0.25,
+  legend = "Means by Season",
+  col    = "red",
+  lwd    = 2,
+  bty    = "o",
+  horiz  = TRUE,
+  xpd    = TRUE
+)
+
+# Reset layout
+par(mfrow = c(1, 1))
+
+```
+
+```{r}
+############################################################
+# Quarterly line chart of air cargo traffic (1998–2025)
+# Based on CAR.xlsx
+############################################################
+
+# -------------------------------
+# Load required packages
+# -------------------------------
+library(readxl)
+
+# -------------------------------
+# Read CAR data
+# -------------------------------
+car_df <- read_excel("E:/A学习/A第二学期/SQB7038 P1/数据/SARIMAX数据处理/导入R/CAR.xlsx")
+
+# Standardize column names (if needed)
+colnames(car_df) <- c("Year", "Quarter", "CAR")
+
+# Sort by time (important)
+car_df <- car_df[order(car_df$Year, car_df$Quarter), ]
+
+# -------------------------------
+# Construct quarterly time series
+# -------------------------------
+car_ts <- ts(
+  car_df$CAR,
+  start = c(min(car_df$Year), min(car_df$Quarter)),
+  frequency = 4
+)
+
+# -------------------------------
+# Plot: Quarterly line chart
+# -------------------------------
+plot(
+  car_ts,
+  type = "l",
+  col  = "steelblue",
+  lwd  = 2,
+  xlab = "Time",
+  ylab = "CAR (thousand tons)",
+  main = "Quarterly line chart of air cargo traffic for the period 1998–2025"
+)
+
+grid()
+
+```
+
+
+
+
+
